@@ -1,0 +1,12 @@
+node_modules/
+dist/
+coverage/
+.env
+.env.*
+!.env.example
+*.tmp
+.DS_Store
+
+# Project data is local production material (assets, audio, renders).
+projects/*
+!projects/.gitkeep

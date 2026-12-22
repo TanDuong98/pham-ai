@@ -1,0 +1,6 @@
+# Pham Ca AI is a single-package workspace today. Modules live in top-level
+# folders (orchestrator/, agents/, services/, schemas/, shared/) of the root
+# package. To split one into its own package later, add a package.json in that
+# folder and list it below.
+packages:
+  - "."
