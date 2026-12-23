@@ -70,6 +70,7 @@ pnpm phamca run     phamca_001          # (re)run the current stage
 pnpm phamca resume  phamca_001          # recover after a crash/kill, then continue
 pnpm phamca history phamca_001          # checkpoint journal
 pnpm phamca list
+pnpm phamca unlock  phamca_001          # show the project lock; clear a stale one (see "Project lock")
 ```
 
 Agent 02 (live) reads media you supply. Put files in
@@ -84,13 +85,35 @@ record its provenance and license:
 
 Exit codes: `0` ok · `1` error · `2` a stage ran but failed (see the message, fix, `run` again).
 
+## Project lock
+
+Every command that changes a project holds its lock; a second command on the
+same project fails immediately with `PROJECT_LOCKED` (nothing queues). If a
+command crashed, the next one takes the lock over automatically, but only when
+the recorded owner was on this Mac and its process is confirmed dead. Anything
+uncertain (empty or damaged lock files, another hostname, unknown process
+state, a pre-v2 `.lock` file) blocks until you clear it yourself:
+
+```bash
+pnpm phamca unlock phamca_001                          # show owner, state and generation
+pnpm phamca unlock phamca_001 --generation 4           # clear it (asks y/N)
+pnpm phamca unlock phamca_001 --generation 4 --yes     # non-interactive
+pnpm phamca unlock phamca_001 --legacy                 # remove a pre-v2 .lock file
+```
+
+`unlock` never clears a lock whose owner is a live process on this Mac. The lock
+needs a filesystem with atomic hard links (APFS/HFS+); elsewhere commands fail
+with `LOCK_UNSUPPORTED` instead of locking unsafely. Details and limitations:
+[docs/LOCKING.md](docs/LOCKING.md).
+
 ## Project folder
 
 ```
 projects/phamca_001/
 ├── project.json                 song, requirements, attachments
 ├── workflow-state.json          state machine (atomic writes, revision counter)
-├── .lock                        present while a command is mutating the project
+├── .locks/                      project lock: immutable gen-N.lock / gen-N.released files
+│                                (see docs/LOCKING.md; never edit or delete by hand)
 ├── checkpoints/                 history.jsonl (append-only) + latest.json
 ├── logs/                        workflow.log (Pino JSON), screenshots/
 ├── agent-01/

@@ -75,7 +75,10 @@ export const DEFAULT_TARGET_DURATION = { minSec: 120, maxSec: 180 } as const;
 export const FILES = {
   project: "project.json",
   workflowState: "workflow-state.json",
-  lock: ".lock",
+  /** Lock v2 directory (docs/LOCKING.md). */
+  lockDir: ".locks",
+  /** Pre-v2 lock file; only read (it blocks until `phamca unlock --legacy`). */
+  legacyLock: ".lock",
   checkpoint: "checkpoints/latest.json",
   checkpointHistory: "checkpoints/history.jsonl",
   workflowLog: "logs/workflow.log",

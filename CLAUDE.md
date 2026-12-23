@@ -10,6 +10,7 @@ stripping (no build step). pnpm. Zod, Pino, Vitest. **No database**.
 corepack pnpm install          # or `pnpm install` after `corepack enable`
 pnpm typecheck                 # tsc --noEmit
 pnpm test                      # vitest run
+pnpm test:stress               # 16-process x 50-trial lock race (~2 min)
 pnpm phamca <cmd>              # CLI (loads .env if present); see README
 PHAMCA_MODE=stub pnpm phamca create --song "..." --artist "..."   # offline end-to-end
 ```
@@ -41,6 +42,9 @@ PHAMCA_MODE=stub pnpm phamca create --song "..." --artist "..."   # offline end-
 9. **No speculative CapCut automation.** Unimplemented commands return
    `PENDING_INTEGRATION`. Don't claim an integration works unless tested.
 10. Use typed errors from `shared/errors` (stable `code`), not bare `Error`.
+11. **Project lock = Lock v2** (`shared/utils/lock.ts`, `docs/LOCKING.md`): lock
+    files are immutable and never deleted; never "simplify" it to unlink/rename.
+    Any change to it must pass `pnpm test` and `pnpm test:stress`.
 
 ## Layout
 

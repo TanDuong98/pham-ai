@@ -11,6 +11,7 @@
     "phamca": "node --env-file-if-exists=.env orchestrator/src/index.ts",
     "typecheck": "tsc --noEmit",
     "test": "vitest run",
+    "test:stress": "vitest run --config vitest.stress.config.ts",
     "test:watch": "vitest",
     "check": "pnpm typecheck && pnpm test"
   },

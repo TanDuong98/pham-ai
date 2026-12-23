@@ -12,17 +12,20 @@
  *   pnpm phamca resume  <projectId> [--no-run]
  *   pnpm phamca cancel  <projectId>
  *   pnpm phamca history <projectId>
+ *   pnpm phamca unlock  <projectId> [--generation N | --legacy] [--yes]
  *   pnpm phamca hs      ping|status|open-capcut|screenshot [--out file.png]
  *
  * Exit codes: 0 ok · 1 error · 2 stage ran but failed validation/execution.
  */
 import path from "node:path";
+import { createInterface } from "node:readline/promises";
 import { parseArgs } from "node:util";
 import { createAgentRegistry } from "../../agents/index.ts";
 import { REVIEW_DECISIONS, STAGES, type ReviewDecision, type StageId } from "../../shared/constants/index.ts";
-import { PhamCaError, ValidationError, errorMessage } from "../../shared/errors/index.ts";
+import { NotFoundError, PhamCaError, ProjectLockedError, ValidationError, errorMessage } from "../../shared/errors/index.ts";
 import { loadConfig, type AppConfig } from "../../shared/utils/config.ts";
-import { ensureDir } from "../../shared/utils/fs-json.ts";
+import { ensureDir, pathExists } from "../../shared/utils/fs-json.ts";
+import { forceUnlock, inspectLock, type LockState } from "../../shared/utils/lock.ts";
 import { createServices } from "../../services/index.ts";
 import { CheckpointManager } from "./checkpoint-manager.ts";
 import { WorkflowEngine, type StageRunOutcome } from "./workflow-engine.ts";
@@ -43,6 +46,9 @@ Commands:
   resume  <id> [--no-run]                      Recover an interrupted workflow and continue
   cancel  <id>                                 Cancel the project
   history <id>                                 Show the checkpoint journal
+  unlock  <id> [--generation N | --legacy] [--yes]
+                                               Show the project lock; clear a stale or
+                                               blocked one (never a live owner's)
   hs      ping|status|open-capcut|screenshot [--out <file.png>]
                                                Talk to the Hammerspoon bridge
 
@@ -132,6 +138,9 @@ async function main(argv: string[]): Promise<number> {
       "no-run": { type: "boolean" },
       json: { type: "boolean" },
       out: { type: "string" },
+      generation: { type: "string" },
+      legacy: { type: "boolean" },
+      yes: { type: "boolean", short: "y" },
       help: { type: "boolean", short: "h" },
     },
   });
@@ -226,12 +235,75 @@ async function main(argv: string[]): Promise<number> {
       for (const c of history) out(`${c.at}  ${c.event.padEnd(18)} ${(c.stage ?? "").padEnd(9)} ${c.version !== null ? `v${c.version}` : ""} ${c.details ? JSON.stringify(c.details) : ""}`);
       return 0;
     }
+    case "unlock":
+      return unlock(config, needId(), values);
     case "hs":
       return hammerspoon(config, arg1, values.out);
     default:
       out(USAGE);
       return 1;
   }
+}
+
+function describeLock(s: LockState): string[] {
+  const lines = [`state: ${s.state}${"reason" in s ? ` (${s.reason})` : ""}${s.state === "held" && s.self ? " (this process)" : ""}   generation: ${s.generation}`];
+  if ("detail" in s) lines.push(`detail: ${s.detail}`);
+  if ("record" in s && s.record) {
+    const r = s.record;
+    lines.push(`owner: pid ${r.pid} on ${r.hostname}   command: ${r.command}   since: ${r.acquiredAt}`);
+  }
+  if (s.state === "blocked" && s.legacy) {
+    lines.push(`legacy file: ${s.legacy.file}`);
+    lines.push(`legacy content: ${s.legacy.content ? JSON.stringify(s.legacy.content) : JSON.stringify(s.legacy.raw) + " (unparseable)"}`);
+  }
+  return lines;
+}
+
+/** `phamca unlock`: show the lock; clear a stale/blocked one after explicit confirmation (docs/LOCKING.md §6). */
+async function unlock(config: AppConfig, id: string, values: { generation?: string; legacy?: boolean; yes?: boolean }): Promise<number> {
+  const paths = new ProjectPaths(config.projectsDir, id);
+  if (!(await pathExists(paths.root))) throw new NotFoundError(`Project ${id} not found`);
+  const state = await inspectLock(paths.lock);
+  out(`Lock of ${id} (${paths.lock.dir})`);
+  for (const l of describeLock(state)) out(`  ${l}`);
+
+  if (values.generation === undefined && !values.legacy) {
+    if (state.state === "stale" || state.state === "blocked") {
+      out("");
+      out(state.state === "blocked" && state.reason === "legacy-lock"
+        ? `Verify no old phamca process is running, then: pnpm phamca unlock ${id} --legacy`
+        : `Verify that process ${"record" in state && state.record ? state.record.pid : "?"} is not running phamca, then: pnpm phamca unlock ${id} --generation ${state.generation}`);
+    }
+    return 0;
+  }
+  if (state.state === "free") throw new ProjectLockedError("Lock is not held; nothing to unlock", state);
+  if (state.state === "held") throw new ProjectLockedError(`Refusing to unlock: the lock is held by a live process (pid ${state.record.pid}). Stop that process instead.`, state);
+  if (values.generation !== undefined && values.legacy) throw new ValidationError("Use either --generation or --legacy, not both");
+  let expected: { generation: number } | { legacy: true };
+  if (values.legacy) {
+    expected = { legacy: true };
+  } else {
+    const generation = Number(values.generation);
+    if (!Number.isSafeInteger(generation) || generation < 1) throw new ValidationError(`Invalid --generation "${values.generation}"`);
+    if (generation !== state.generation) throw new ProjectLockedError(`Generation mismatch: the lock is at generation ${state.generation}, not ${generation}. Nothing was changed.`, state);
+    expected = { generation };
+  }
+
+  if (!values.yes) {
+    if (!process.stdin.isTTY) throw new ValidationError("unlock needs explicit confirmation: re-run with --yes (stdin is not a terminal)");
+    const rl = createInterface({ input: process.stdin, output: process.stdout });
+    const answer = (await rl.question("Clear this lock? Only do this if no phamca process is working on the project. [y/N] ")).trim().toLowerCase();
+    rl.close();
+    if (answer !== "y" && answer !== "yes") {
+      out("Aborted; nothing was changed.");
+      return 1;
+    }
+  }
+  const res = await forceUnlock(paths.lock, expected);
+  out(res.superseded === "legacy"
+    ? `Removed legacy lock file.`
+    : `Unlocked: generation ${res.superseded} superseded by generation ${res.releasedGeneration} (released). Lock files are kept as history.`);
+  return 0;
 }
 
 async function hammerspoon(config: AppConfig, sub: string | undefined, outFile: string | undefined): Promise<number> {
@@ -261,6 +333,7 @@ main(process.argv.slice(2)).then(
     if (err instanceof PhamCaError) {
       process.stderr.write(`✖ [${err.code}] ${err.message}\n`);
       if (err instanceof ValidationError) for (const i of err.issues) process.stderr.write(`  - ${i}\n`);
+      if (err.code === "PROJECT_LOCKED" && process.argv[2] !== "unlock") process.stderr.write("  Inspect the lock with: pnpm phamca unlock <projectId>\n");
     } else {
       process.stderr.write(`✖ ${errorMessage(err)}\n${(err as Error).stack ?? ""}\n`);
     }

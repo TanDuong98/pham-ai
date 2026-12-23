@@ -11,6 +11,7 @@ export type ErrorCode =
   | "REVIEW_ERROR"
   | "AGENT_FAILED"
   | "PROJECT_LOCKED"
+  | "LOCK_UNSUPPORTED"
   | "PENDING_INTEGRATION"
   | "AUTOMATION_ERROR"
   | "CONFIG_ERROR";
@@ -68,6 +69,13 @@ export class AgentError extends PhamCaError {
 export class ProjectLockedError extends PhamCaError {
   constructor(message: string, details?: unknown) {
     super("PROJECT_LOCKED", message, details);
+  }
+}
+
+/** The filesystem lacks the atomic operation the lock protocol needs; we fail closed. */
+export class LockUnsupportedError extends PhamCaError {
+  constructor(message: string, details?: unknown) {
+    super("LOCK_UNSUPPORTED", message, details);
   }
 }
 
