@@ -1,4 +1,4 @@
-import { mkdtemp, readdir, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readdir, readFile, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
@@ -46,17 +46,21 @@ describe("atomic JSON", () => {
 
 describe("project lock", () => {
   it("is exclusive and released after use", async () => {
-    const lockFile = path.join(dir, ".lock");
-    const lock = await acquireLock(lockFile, "test");
-    await expect(acquireLock(lockFile, "second")).rejects.toBeInstanceOf(ProjectLockedError);
+    const lockDir = path.join(dir, ".locks");
+    const lock = await acquireLock(lockDir, "test");
+    await expect(acquireLock(lockDir, "second")).rejects.toBeInstanceOf(ProjectLockedError);
     await lock.release();
-    await expect(withLock(lockFile, "third", async () => "ok")).resolves.toBe("ok");
+    await expect(withLock(lockDir, "third", async () => "ok")).resolves.toBe("ok");
   });
 
   it("takes over a stale lock from a dead process", async () => {
-    const lockFile = path.join(dir, ".lock");
-    await writeFile(lockFile, JSON.stringify({ pid: 999_999_9, acquiredAt: "x", command: "dead" }));
-    const lock = await acquireLock(lockFile, "live");
+    const lockDir = path.join(dir, ".locks");
+    await mkdir(lockDir);
+    // pid above macOS's maximum (99998): kill(pid, 0) reports ESRCH, i.e. confirmed dead.
+    const record = { version: 1, generation: 1, nonce: "f".repeat(32), pid: 999_999_9, hostname: os.hostname(), acquiredAt: "x", command: "dead" };
+    await writeFile(path.join(lockDir, "gen-000001.lock"), JSON.stringify(record));
+    const lock = await acquireLock(lockDir, "live");
+    expect(lock.generation).toBe(2);
     await lock.release();
   });
 });

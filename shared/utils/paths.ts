@@ -5,6 +5,7 @@
  */
 import path from "node:path";
 import { FILES, STAGES, type StageId } from "../constants/index.ts";
+import type { LockTarget } from "./lock.ts";
 
 export class ProjectPaths {
   readonly projectId: string;
@@ -21,8 +22,9 @@ export class ProjectPaths {
   get stateFile(): string {
     return path.join(this.root, FILES.workflowState);
   }
-  get lockFile(): string {
-    return path.join(this.root, FILES.lock);
+  /** The project lock (docs/LOCKING.md). */
+  get lock(): LockTarget {
+    return { dir: path.join(this.root, FILES.lockDir), legacyFile: path.join(this.root, FILES.legacyLock) };
   }
   get checkpointFile(): string {
     return path.join(this.root, FILES.checkpoint);

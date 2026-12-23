@@ -8,6 +8,7 @@ import type { AgentContext, StageAgent } from "../shared/types/agent.ts";
 import { acquireLock } from "../shared/utils/lock.ts";
 import { sha256File } from "../shared/utils/hash.ts";
 import { makeTestEnv, SONG, type TestEnv } from "./helpers/engine.ts";
+import { spawnHolder } from "./helpers/lock-race.ts";
 
 let env: TestEnv;
 afterEach(async () => env?.cleanup());
@@ -227,13 +228,33 @@ describe("recovery", () => {
 
   it("refuses to work on a project locked by another live process", async () => {
     const id = await created(env);
-    const lock = await acquireLock(env.paths().lockFile, "other");
+    const lock = await acquireLock(env.paths().lock, "other");
     try {
       // Same PID holds it here, so the engine must still refuse.
       await expect(env.engine.runCurrentStage(id)).rejects.toBeInstanceOf(ProjectLockedError);
     } finally {
       await lock.release();
     }
+  });
+
+  it("refuses to work while a different process holds the project lock", async () => {
+    const id = await created(env);
+    const holder = await spawnHolder(env.paths().lock.dir);
+    try {
+      await expect(env.engine.runCurrentStage(id)).rejects.toThrow(new RegExp(`locked by process ${holder.pid}`));
+      const { state } = await env.engine.status(id);
+      expect(state).toMatchObject({ status: "created", revision: 0 });
+    } finally {
+      await holder.crash();
+    }
+    // The crashed holder's lock is stale (same host, pid dead) and is taken over.
+    expect((await env.engine.runCurrentStage(id)).status).toBe("waiting_for_review");
+  });
+
+  it("treats a pre-v2 .lock file as blocking", async () => {
+    const id = await created(env);
+    await writeFile(env.paths().lock.legacyFile!, JSON.stringify({ pid: 999_999_9, acquiredAt: "x", command: "run" }));
+    await expect(env.engine.runCurrentStage(id)).rejects.toThrow(/legacy-lock/);
   });
 
   it("refuses a decision on an already-decided review", async () => {

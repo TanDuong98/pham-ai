@@ -19,6 +19,6 @@
     "skipLibCheck": true,
     "noEmit": true
   },
-  "include": ["orchestrator", "agents", "services", "schemas", "shared", "automation/scripts", "tests", "vitest.config.ts"],
+  "include": ["orchestrator", "agents", "services", "schemas", "shared", "automation/scripts", "tests", "vitest.config.ts", "vitest.stress.config.ts"],
   "exclude": ["node_modules", "projects"]
 }

@@ -151,7 +151,7 @@ export class WorkflowEngine {
       audio,
     });
 
-    return withLock(ctx.paths.lockFile, "create", async () => {
+    return withLock(ctx.paths.lock, "create", async () => {
       await writeValidatedJson(ctx.paths.projectFile, ProjectSchema, project);
       const state = await ctx.state.create();
       await ctx.checkpoints.record("project_created", { stage: null, version: null, stateRevision: state.revision });
@@ -192,7 +192,7 @@ export class WorkflowEngine {
 
   async cancel(projectId: string): Promise<WorkflowState> {
     const ctx = await this.existingContext(projectId);
-    return withLock(ctx.paths.lockFile, "cancel", async () => {
+    return withLock(ctx.paths.lock, "cancel", async () => {
       const state = await ctx.state.save(transitions.cancel(await ctx.state.load(), ctx.state.now()));
       await ctx.checkpoints.record("project_cancelled", { stage: state.currentStage, version: null, stateRevision: state.revision });
       return state;
@@ -206,7 +206,7 @@ export class WorkflowEngine {
   /** Run the current stage, if it is runnable. Never advances past a review gate. */
   async runCurrentStage(projectId: string): Promise<StageRunOutcome> {
     const ctx = await this.existingContext(projectId);
-    return withLock(ctx.paths.lockFile, "run", () => this.executeStage(ctx));
+    return withLock(ctx.paths.lock, "run", () => this.executeStage(ctx));
   }
 
   private async executeStage(ctx: ProjectContext): Promise<StageRunOutcome> {
@@ -316,7 +316,7 @@ export class WorkflowEngine {
 
   async review(projectId: string, decision: ReviewDecision, feedback: string | null): Promise<WorkflowState> {
     const ctx = await this.existingContext(projectId);
-    return withLock(ctx.paths.lockFile, `review:${decision}`, () => this.applyReview(ctx, decision, feedback));
+    return withLock(ctx.paths.lock, `review:${decision}`, () => this.applyReview(ctx, decision, feedback));
   }
 
   private async applyReview(ctx: ProjectContext, decision: ReviewDecision, feedback: string | null): Promise<WorkflowState> {
@@ -364,7 +364,7 @@ export class WorkflowEngine {
    */
   async resume(projectId: string, opts: { run: boolean } = { run: true }): Promise<RecoveryReport & { run: StageRunOutcome | null }> {
     const ctx = await this.existingContext(projectId);
-    return withLock(ctx.paths.lockFile, "resume", async () => {
+    return withLock(ctx.paths.lock, "resume", async () => {
       const report = await this.recover(ctx);
       let run: StageRunOutcome | null = null;
       if (opts.run && isRunnable(report.state)) {
