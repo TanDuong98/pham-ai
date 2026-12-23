@@ -98,14 +98,21 @@ export class VersionManager {
     return out;
   }
 
-  /** Hash project-relative files. */
+  /** Hash project-relative files. Missing files are reported together as a typed ValidationError. */
   async fileRecords(relPaths: string[]): Promise<FileRecord[]> {
     const records: FileRecord[] = [];
+    const missing: string[] = [];
     for (const rel of relPaths) {
       const abs = this.paths.abs(rel);
-      const s = await stat(abs);
-      records.push({ path: rel, sha256: await sha256File(abs), bytes: s.size });
+      try {
+        const s = await stat(abs);
+        records.push({ path: rel, sha256: await sha256File(abs), bytes: s.size });
+      } catch (err) {
+        if ((err as NodeJS.ErrnoException).code !== "ENOENT") throw err;
+        missing.push(`${rel}: missing`);
+      }
     }
+    if (missing.length > 0) throw new ValidationError("Output files are missing", missing);
     return records;
   }
 
@@ -135,12 +142,26 @@ export class VersionManager {
   }
 
   /**
-   * Called on approval: re-hash outputs (the reviewer may have edited files
-   * during review), flag edits, and lock the version.
+   * Called after an APPROVE decision was recorded. `approved` is the exact set
+   * of output bytes the reviewer approved (from the review file); the version
+   * is locked only if the files on disk are still exactly those bytes.
+   * Idempotent: locking an already-locked version just verifies it, so a
+   * replayed approval after a crash is safe. Flags reviewer edits (files that
+   * differ from what the agent produced).
    */
-  async lock(stage: StageId, version: number): Promise<VersionMeta> {
+  async lock(stage: StageId, version: number, approved: FileRecord[]): Promise<VersionMeta> {
     const meta = await this.getMeta(stage, version);
+    if (meta.status !== "completed") throw new InvalidTransitionError(`Cannot lock ${stage} v${version}: status is ${meta.status}`);
     const fresh = await this.fileRecords(meta.outputs.map((o) => o.path));
+    const problems = diffRecords(approved, fresh);
+    if (problems.length > 0) {
+      throw new ValidationError(`${stage} v${version} no longer matches what was approved. Restore the files, or reject/revise.`, problems);
+    }
+    if (meta.locked) {
+      const drift = diffRecords(meta.outputs, fresh);
+      if (drift.length > 0) throw new ValidationError(`Locked version ${stage} v${version} was modified`, drift);
+      return meta;
+    }
     const edited = fresh.some((f, i) => f.sha256 !== meta.outputs[i]?.sha256);
     return this.writeMeta({ ...meta, outputs: fresh, reviewerEdited: meta.reviewerEdited || edited, locked: true });
   }
@@ -170,4 +191,18 @@ export class VersionManager {
   private async writeMeta(meta: VersionMeta): Promise<VersionMeta> {
     return writeValidatedJson(this.paths.versionMetaFile(meta.stage, meta.version), VersionMetaSchema, meta);
   }
+}
+
+/** Differences between an expected and an actual set of file records, as readable problems. */
+export function diffRecords(expected: FileRecord[], actual: FileRecord[]): string[] {
+  const problems: string[] = [];
+  const got = new Map(actual.map((r) => [r.path, r]));
+  for (const e of expected) {
+    const a = got.get(e.path);
+    if (!a) problems.push(`${e.path}: missing`);
+    else if (a.sha256 !== e.sha256) problems.push(`${e.path}: content differs from the approved version`);
+    got.delete(e.path);
+  }
+  for (const extra of got.keys()) problems.push(`${extra}: not part of the approved set`);
+  return problems;
 }

@@ -120,6 +120,15 @@ describe("review / report / project schemas", () => {
     expect(ReviewSchema.safeParse(base).success).toBe(false);
     expect(ReviewSchema.safeParse({ ...base, feedback: "why" }).success).toBe(true);
   });
+  it("review approvedOutputs: optional (old reviews), only with approve, never empty", () => {
+    const rec = { path: "agent-01/output/v1/script.md", sha256: "a".repeat(64), bytes: 10 };
+    const approved = { ...base, status: "approved", decision: "approve" };
+    expect(ReviewSchema.safeParse(approved).success).toBe(true); // pre-Task-2 file without the field
+    expect(ReviewSchema.safeParse({ ...approved, approvedOutputs: [rec] }).success).toBe(true);
+    expect(ReviewSchema.safeParse({ ...approved, approvedOutputs: [] }).success).toBe(false);
+    expect(ReviewSchema.safeParse({ ...base, feedback: "why", approvedOutputs: [rec] }).success).toBe(false);
+    expect(ReviewSchema.safeParse({ ...base, feedback: "why", approvedOutputs: null }).success).toBe(true);
+  });
   it("a completed execution report must reference a video", () => {
     const r = {
       schemaVersion: 1, projectId: "phamca_001", version: 1, editingPlanVersion: 1, mode: "live", status: "completed",

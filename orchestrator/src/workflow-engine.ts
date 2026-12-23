@@ -31,7 +31,7 @@ import { isoNow, systemClock, type Clock } from "../../shared/utils/time.ts";
 import { SCHEMA_VERSION, TokenUsageSchema, type TokenUsage } from "../../schemas/common.schema.ts";
 import { ProjectSchema, type Project, type ProjectInput } from "../../schemas/project.schema.ts";
 import type { Review } from "../../schemas/review.schema.ts";
-import { StageInputSchema, type VersionMeta } from "../../schemas/version.schema.ts";
+import { StageInputSchema, type FileRecord, type VersionMeta } from "../../schemas/version.schema.ts";
 import type { WorkflowState } from "../../schemas/workflow-state.schema.ts";
 import type { Services } from "../../services/index.ts";
 import { runAgent } from "./agent-runner.ts";
@@ -39,7 +39,7 @@ import { CheckpointManager } from "./checkpoint-manager.ts";
 import { validateStageOutputs } from "./output-validator.ts";
 import { ReviewManager } from "./review-manager.ts";
 import { isRunnable, previousStageIds, StateManager, transitions } from "./state-manager.ts";
-import { VersionManager } from "./version-manager.ts";
+import { diffRecords, VersionManager } from "./version-manager.ts";
 
 export interface EngineDeps {
   projectsDir: string;
@@ -319,8 +319,14 @@ export class WorkflowEngine {
     return withLock(ctx.paths.lock, `review:${decision}`, () => this.applyReview(ctx, decision, feedback));
   }
 
+  /**
+   * Order matters (README: "How a decision is recorded"): validate and hash → record the
+   * decision in the review file (CAS; the commit point) → lock the version →
+   * save state. A crash after the commit point is completed by `resume`,
+   * which replays the recorded decision through `finishDecision`.
+   */
   private async applyReview(ctx: ProjectContext, decision: ReviewDecision, feedback: string | null): Promise<WorkflowState> {
-    let state = await ctx.state.load();
+    const state = await ctx.state.load();
     const stage = state.currentStage;
     if (!stage || state.stages[stage].status !== "waiting_for_review") {
       throw new InvalidTransitionError(`Nothing to review: ${stage ? `${stage} is ${state.stages[stage].status}` : `project is ${state.status}`}`);
@@ -328,26 +334,66 @@ export class WorkflowEngine {
     const version = state.stages[stage].version;
     // Validate everything first so a refused decision changes nothing on disk.
     transitions.applyDecision(state, stage, decision, feedback, ctx.state.now());
-    await ctx.reviews.assertDecidable(stage, version, decision, feedback);
+    const { token } = await ctx.reviews.assertDecidable(stage, version, decision, feedback);
+    // The reviewer may have edited files; re-validate and fix the exact bytes being approved.
+    const approvedOutputs = decision === "approve" ? await this.validatedOutputs(ctx, state, stage, version, `Cannot approve ${stage} v${version}`) : null;
+    await ctx.reviews.decide(stage, version, decision, feedback, token, approvedOutputs);
+    return this.finishDecision(ctx, state, stage, version, decision, feedback, approvedOutputs, "review_decided");
+  }
 
-    if (decision === "approve") {
-      // The reviewer may have edited files; re-validate before freezing them.
-      const project = await this.loadProject(ctx);
-      const upstream = await this.resolveUpstream(ctx, state, stage);
-      const validation = await validateStageOutputs({ paths: ctx.paths, project, stage, version, upstream });
-      if (validation.errors.length > 0) {
-        throw new ValidationError(`Cannot approve ${stage} v${version}: outputs no longer validate`, validation.errors);
+  /**
+   * Validate a version's outputs for approval and return their hashes. Refuses
+   * if they fail validation or change while being validated.
+   */
+  private async validatedOutputs(ctx: ProjectContext, state: WorkflowState, stage: StageId, version: number, what: string): Promise<FileRecord[]> {
+    const meta = await ctx.versions.getMeta(stage, version);
+    const paths = meta.outputs.map((o) => o.path);
+    // Hash before AND after validating, so a file changed during validation is caught.
+    const hash = async (): Promise<FileRecord[]> => {
+      try {
+        return await ctx.versions.fileRecords(paths);
+      } catch (err) {
+        if (err instanceof ValidationError) throw new ValidationError(`${what}: outputs no longer validate`, err.issues);
+        throw err;
       }
-      await ctx.versions.lock(stage, version);
+    };
+    const before = await hash();
+    const project = await this.loadProject(ctx);
+    const upstream = await this.resolveUpstream(ctx, state, stage);
+    const validation = await validateStageOutputs({ paths: ctx.paths, project, stage, version, upstream });
+    if (validation.errors.length > 0) throw new ValidationError(`${what}: outputs no longer validate`, validation.errors);
+    const changed = diffRecords(before, await hash());
+    if (changed.length > 0) throw new ValidationError(`${what}: outputs changed while being validated; try again`, changed);
+    return before;
+  }
+
+  /** Everything derived from a recorded decision: version lock (approve), state, checkpoints. Safe to replay. */
+  private async finishDecision(
+    ctx: ProjectContext,
+    state: WorkflowState,
+    stage: StageId,
+    version: number,
+    decision: ReviewDecision,
+    feedback: string | null,
+    approvedOutputs: FileRecord[] | null,
+    event: "review_decided" | "recovered",
+  ): Promise<WorkflowState> {
+    if (decision === "approve") {
+      if (!approvedOutputs) throw new InvalidTransitionError(`Approval of ${stage} v${version} has no approved outputs`);
+      await ctx.versions.lock(stage, version, approvedOutputs);
     }
-    await ctx.reviews.decide(stage, version, decision, feedback);
-    state = await ctx.state.save(transitions.applyDecision(state, stage, decision, feedback, ctx.state.now()));
-    await ctx.checkpoints.record("review_decided", { stage, version, stateRevision: state.revision, details: { decision } });
-    if (state.status === "completed") {
-      await ctx.checkpoints.record("project_completed", { stage: null, version: null, stateRevision: state.revision });
+    const next = await ctx.state.save(transitions.applyDecision(state, stage, decision, feedback, ctx.state.now()));
+    await ctx.checkpoints.record(event, {
+      stage,
+      version,
+      stateRevision: next.revision,
+      details: event === "recovered" ? { replayed: decision } : { decision },
+    });
+    if (next.status === "completed") {
+      await ctx.checkpoints.record("project_completed", { stage: null, version: null, stateRevision: next.revision });
     }
-    ctx.logger.info({ stage, version, decision }, "review decided");
-    return state;
+    ctx.logger.info({ stage, version, decision, replayed: event === "recovered" }, "review decided");
+    return next;
   }
 
   // -------------------------------------------------------------------------
@@ -415,8 +461,20 @@ export class WorkflowEngine {
     if (stageState.status === "waiting_for_review") {
       const review = await ctx.reviews.find(stage, version);
       if (review?.decision) {
-        state = await ctx.state.save(transitions.applyDecision(state, stage, review.decision, review.feedback, ctx.state.now()));
-        await ctx.checkpoints.record("recovered", { stage, version, stateRevision: state.revision, details: { replayed: review.decision } });
+        // Replay the recorded decision. An approval is re-validated and accepts
+        // only the bytes recorded with it (reviews from before approvedOutputs
+        // existed accept the bytes that validate now).
+        let approvedOutputs: FileRecord[] | null = null;
+        if (review.decision === "approve") {
+          const what = `Cannot replay the recorded approval of ${stage} v${version}`;
+          const current = await this.validatedOutputs(ctx, state, stage, version, what);
+          if (review.approvedOutputs) {
+            const changed = diffRecords(review.approvedOutputs, current);
+            if (changed.length > 0) throw new ValidationError(`${what}: files changed after the decision was recorded. Restore them, then run resume again.`, changed);
+          }
+          approvedOutputs = review.approvedOutputs ?? current;
+        }
+        state = await this.finishDecision(ctx, state, stage, version, review.decision, review.feedback, approvedOutputs, "recovered");
         actions.push(`${stage} v${version}: replayed recorded decision "${review.decision}"`);
       }
     }

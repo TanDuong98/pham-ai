@@ -224,6 +224,9 @@ describe("recovery", () => {
     const res = await env.engine.resume(id, { run: false });
     expect(res.actions[0]).toMatch(/replayed/);
     expect(res.state.currentStage).toBe("agent-02");
+    // The replayed approval must also lock the version so the next stage can consume it.
+    expect((await new VersionManager(env.paths()).getMeta("agent-01", 1)).locked).toBe(true);
+    expect((await env.engine.runCurrentStage(id)).status).toBe("waiting_for_review");
   });
 
   it("refuses to work on a project locked by another live process", async () => {
@@ -262,7 +265,10 @@ describe("recovery", () => {
     await env.engine.runCurrentStage(id);
     const rm = (await import("../orchestrator/src/review-manager.ts")).ReviewManager;
     const reviews = new rm(env.paths());
-    await reviews.decide("agent-01", 1, "approve", null);
-    await expect(reviews.decide("agent-01", 1, "reject", "x")).rejects.toBeInstanceOf(ReviewError);
+    const { token } = await reviews.assertDecidable("agent-01", 1, "approve", null);
+    const outputs = await new VersionManager(env.paths()).fileRecords((await new VersionManager(env.paths()).getMeta("agent-01", 1)).outputs.map((o) => o.path));
+    await reviews.decide("agent-01", 1, "approve", null, token, outputs);
+    await expect(reviews.assertDecidable("agent-01", 1, "reject", "x")).rejects.toBeInstanceOf(ReviewError);
+    await expect(reviews.decide("agent-01", 1, "reject", "x", token, null)).rejects.toBeInstanceOf(ReviewError);
   });
 });

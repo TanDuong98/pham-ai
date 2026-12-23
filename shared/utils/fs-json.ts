@@ -11,6 +11,7 @@ import { access, mkdir, open, readFile, readdir, rename, rm, stat } from "node:f
 import path from "node:path";
 import type { z } from "zod";
 import { NotFoundError, ValidationError } from "../errors/index.ts";
+import { sha256 } from "./hash.ts";
 import { formatZodIssues } from "./zod-format.ts";
 
 export async function ensureDir(dir: string): Promise<void> {
@@ -74,19 +75,39 @@ export async function writeValidatedJson<S extends z.ZodType>(
   return parsed.data;
 }
 
-export async function readJsonUnknown(file: string): Promise<unknown> {
-  let raw: string;
+async function readRaw(file: string): Promise<Buffer> {
   try {
-    raw = await readFile(file, "utf8");
+    return await readFile(file);
   } catch (err) {
     if ((err as NodeJS.ErrnoException).code === "ENOENT") throw new NotFoundError(`File not found: ${file}`);
     throw err;
   }
+}
+
+function parseRaw(file: string, raw: Buffer): unknown {
   try {
-    return JSON.parse(raw) as unknown;
+    return JSON.parse(raw.toString("utf8")) as unknown;
   } catch (err) {
     throw new ValidationError(`Invalid JSON in ${file}`, [(err as Error).message]);
   }
+}
+
+export async function readJsonUnknown(file: string): Promise<unknown> {
+  return parseRaw(file, await readRaw(file));
+}
+
+/**
+ * Read and validate a JSON file, also returning the sha256 of the exact bytes
+ * that were parsed. Used as a compare-and-swap token: re-read before writing
+ * and refuse if the hash moved.
+ */
+export async function readJsonWithHash<S extends z.ZodType>(file: string, schema: S): Promise<{ value: z.output<S>; sha256: string }> {
+  const raw = await readRaw(file);
+  const parsed = schema.safeParse(parseRaw(file, raw));
+  if (!parsed.success) {
+    throw new ValidationError(`Schema validation failed for ${file}`, formatZodIssues(parsed.error));
+  }
+  return { value: parsed.data, sha256: sha256(raw) };
 }
 
 /** Read and validate a JSON file. */

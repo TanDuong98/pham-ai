@@ -35,6 +35,23 @@ Review decisions:
 - **revise --feedback "..."**: the same agent gets the previous version plus your feedback and makes targeted changes. The result is a new version.
 - **reject --feedback "..."**: the same agent regenerates from scratch with your feedback. The result is a new version.
 
+How a decision is recorded:
+
+1. The engine checks that the review is still undecided, and remembers a hash of
+   the review file at that moment.
+2. For **approve** it re-validates the outputs and hashes them.
+3. It writes the decision into `review/vN.review.json`. For **approve** this
+   includes `approvedOutputs`, the path and sha256 of every approved file.
+   If the review file changed since step 1, nothing is recorded and you decide again.
+4. Only after that does it lock the version (approve only) and update
+   `workflow-state.json`.
+
+If a command is interrupted after step 3, `pnpm phamca resume <id>` finishes it
+from the recorded decision. A recorded approval is replayed only if the outputs
+still validate and are byte-for-byte the files in `approvedOutputs`; otherwise
+`resume` refuses, names the changed files, and changes nothing. Review files
+written before `approvedOutputs` existed are replayed if the outputs validate.
+
 Earlier versions are never overwritten, and the next stage never starts without approval.
 
 ## Install
